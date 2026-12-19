@@ -1299,6 +1299,13 @@ impl HostPipeline {
         for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let stage_lean = lean.of(i);
             let translated = translation(shader, quad, fallback, stage_lean)?;
+            let plan = translated.plan();
+            if crate::rt::fallback_active() && plan.structures {
+                return refuse(
+                    "host ray tracing: shader skipped by DXR tier 1.0 fallback scope",
+                    shaders,
+                );
+            }
             let t = &translated.host;
             let stage_fallback =
                 fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
@@ -1315,7 +1322,8 @@ impl HostPipeline {
                 promoted_uav_bundle: None,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                walks_listed: !crate::rt::fallback_active()
+                    && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback
                     && !stage_lean
@@ -1323,7 +1331,7 @@ impl HostPipeline {
                 quad,
                 fallback: stage_fallback,
                 lean: stage_lean,
-                plan: translated.plan(),
+                plan,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {

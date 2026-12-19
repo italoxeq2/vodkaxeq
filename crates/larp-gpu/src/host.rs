@@ -2460,6 +2460,27 @@ pub(crate) fn shadow_od() -> bool {
     HOST.get().and_then(|h| h.as_ref().ok()).is_some_and(|host| host.shadow_od)
 }
 
+/// Query only an already initialized device; offline translation must not create one.
+pub(crate) fn initialized_raytracing_tier() -> Option<i32> {
+    static TIER_CACHE: OnceLock<i32> = OnceLock::new();
+    if let Some(&tier) = TIER_CACHE.get() {
+        return Some(tier);
+    }
+    let host = HOST.get().and_then(|r| r.as_ref().ok())?;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            std::mem::size_of_val(&options) as u32,
+        )
+    }.ok()?;
+    let tier = options.RaytracingTier.0;
+    let _ = TIER_CACHE.set(tier);
+    Some(tier)
+}
+
 fn adapter_luid(desc: &DXGI_ADAPTER_DESC1) -> String {
     format!("{:08x}:{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart)
 }

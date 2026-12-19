@@ -218,6 +218,8 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    is_tier10: bool,
+    tier10: Option<Box<File>>,
 }
 
 impl File {
@@ -453,6 +455,11 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if crate::rt::fallback_for_shader(&key.0.to_string())
+            && let Some(t10) = base.tier10.as_deref()
+        {
+            return Some(t10);
+        }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -491,6 +498,7 @@ impl Replacements {
 
     fn identity(&self, use_od: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
+        hash.update(&[crate::rt::fallback_scope_tag()]);
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
         let mut selected = Vec::with_capacity(self.files.len());
@@ -808,12 +816,19 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    for file in files.values_mut() {
+        if let Some(fname) = file.path.file_name() {
+            let path = dir.join("tier10").join(fname);
+            file.tier10 = load_tier10_variant(&path, file, &mut refused).map(Box::new);
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_tier10 = files.values().filter(|f| f.tier10.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1197,8 +1212,40 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
         interface: None,
+        is_tier10: false,
+        tier10: None,
     };
     Ok(((hash, stage), file))
+}
+
+fn load_tier10_variant(path: &Path, base: &File, refused: &mut u64) -> Option<File> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut variant = match load_file(path, false) {
+        Ok((_, file)) => file,
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(file = %path.display(), "tier10 shader replacement refused: {why}");
+            return None;
+        }
+    };
+    if variant.bindings.iter().any(|b| b.structure()) {
+        *refused += 1;
+        tracing::warn!(file = %path.display(), "tier10 shader replacement refused: it still binds a ray-tracing structure");
+        return None;
+    }
+    variant.views.clear();
+    variant.heap = false;
+    variant.cbvs.clear();
+    variant.srvs.clear();
+    variant.srv_shift_dword = None;
+    variant.tsrvs.clear();
+    variant.tsrv_shift_dword = None;
+    variant.tuavs.clear();
+    variant.is_tier10 = true;
+    variant.interface.clone_from(&base.interface);
+    Some(variant)
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1359,6 +1406,18 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+fn strip_rt_interface(host: &mut HostShader) {
+    host.root_srvs.retain(|&s| !is_rtas_slot(s));
+    host.root_uavs
+        .retain(|&s| s != SLOT_RT_COUNTS && !crate::rt::is_positions_slot(s));
+    host.user_data.retain(|u| {
+        !matches!(
+            u.root,
+            RootType::Other(kind) if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS)
+        )
+    });
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1377,6 +1436,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if file.is_tier10 {
+        strip_rt_interface(&mut with);
+    }
     // Hand-written replacements read table CBVs/SRVs through `t252` (`SLOT_TABLES`)
     // and view shifts through `t253` (`SLOT_SHIFTS`), not promoted root CBVs/SRVs or
     // packed shifts. Normalize `with` BEFORE validating replacement bindings so
@@ -1421,6 +1483,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     });
     if !binds_shifts {
         with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_SHIFTS);
+    } else if !with.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS) {
+        with.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
     }
     let binds_tables = file.bindings.iter().any(|b| {
         b.kind == 4
@@ -1429,6 +1493,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     });
     if !binds_tables {
         with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_TABLES);
+    } else if !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
+        with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
     }
     for &(b_reg, table_slot, entry) in &file.cbvs {
         if !with.root_cbvs.contains(&b_reg) {
@@ -1836,6 +1902,8 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            is_tier10: false,
+            tier10: None,
         }
     }
 
@@ -2078,6 +2146,8 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            is_tier10: false,
+            tier10: None,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());

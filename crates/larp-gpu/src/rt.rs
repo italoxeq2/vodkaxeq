@@ -236,10 +236,14 @@ fn ready() -> Option<&'static Ready> {
         .get_or_init(|| {
             let r = make_ready();
             if r.is_none() {
-                tracing::warn!(
-                    "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
-                     dispatches of the programs translated with host queries are dropped"
-                );
+                if fallback_active() {
+                    tracing::info!(scope = ?fallback_scope(), "host ray tracing: DXR tier 1.0 fallback active (LARP_RT_FALLBACK): using selective tier10 replacement shaders without inline ray queries");
+                } else {
+                    tracing::warn!(
+                        "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
+                         dispatches of the programs translated with host queries are dropped"
+                    );
+                }
             }
             r
         })
@@ -249,6 +253,96 @@ fn ready() -> Option<&'static Ready> {
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
+}
+
+fn fallback_policy(tier: Option<i32>, env_override: Option<&str>) -> bool {
+    match env_override.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => tier.is_some_and(|t| t < D3D12_RAYTRACING_TIER_1_1.0),
+    }
+}
+
+pub(crate) fn fallback_active() -> bool {
+    let env = std::env::var("LARP_RT_FALLBACK").ok();
+    let tier = crate::host::initialized_raytracing_tier();
+    fallback_policy(tier, env.as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackScope {
+    Off,
+    Shadows,
+    NoReflections,
+    All,
+}
+
+const SHADOW_SHADERS: &[&str] = &[
+    "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "1250dc0656b3c091",
+    "17829ac71aab4e8d", "221925bf9ed4e06e", "22f3f0f74693bff9", "32ed072b9f845048",
+    "43ce3255529b200a", "4e816e1ef600ddcf", "51ada146938b49a2", "534b3645dd344ab2",
+    "559d9f0184e15fe3", "5f13c9550dc4ab39", "693d1d787d4a22eb", "7ec122fc9eedf367",
+    "813783478ebb80e6", "881646f629ed5b13", "96ccb14ef981fd85", "9701445db7a7e2f9",
+    "9ad3577822ed8af2", "a1b20bc47e3c9597", "a41f0b553a07e79d", "a96bb7e19625fc8d",
+    "afeea48bbb9913ad", "b0f711280e298008", "b1e1f8b58b12a8bb", "c2d3fdeffa839418",
+    "d50c03da6d935d87", "dbdbf36298727135", "e8c962358d862e3f", "e9c39e7efe3c508d",
+    "f607780aa8e502d0", "f656e96a62bb116b", "fb515ca95d694c18", "ffd9788ba9fec033",
+];
+
+const REFLECTION_SHADERS: &[&str] = &[
+    "08e50a381bf0a55d", "0fa0a1fcb90a8d21", "381ef16494cc782d", "41d9434155880e8a",
+    "6d7fe7745ab9c6d8", "8e5d070d8d4793ea", "be59cd593738e557",
+];
+
+pub(crate) fn fallback_scope() -> FallbackScope {
+    if !fallback_active() {
+        return FallbackScope::Off;
+    }
+    let scope = std::env::var("LARP_RT_FALLBACK_SCOPE").unwrap_or_default();
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "all" | "full" => FallbackScope::All,
+        "no-reflections" | "noreflections" | "no_reflections" => FallbackScope::NoReflections,
+        "off" | "none" | "0" => FallbackScope::Off,
+        _ => FallbackScope::Shadows,
+    }
+}
+
+pub(crate) fn fallback_scope_tag() -> u8 {
+    match fallback_scope() {
+        FallbackScope::Off => 0,
+        FallbackScope::Shadows => 1,
+        FallbackScope::NoReflections => 2,
+        FallbackScope::All => 3,
+    }
+}
+
+pub(crate) fn fallback_for_shader(hash: &str) -> bool {
+    match fallback_scope() {
+        FallbackScope::Off => false,
+        FallbackScope::All => true,
+        FallbackScope::NoReflections => !REFLECTION_SHADERS.contains(&hash),
+        FallbackScope::Shadows => SHADOW_SHADERS.contains(&hash),
+    }
+}
+
+#[test]
+fn fallback_policy_respects_tier_and_override() {
+    let tier10 = Some(D3D12_RAYTRACING_TIER_1_0.0);
+    let tier11 = Some(D3D12_RAYTRACING_TIER_1_1.0);
+    assert!(fallback_policy(tier10, None));
+    assert!(!fallback_policy(tier11, None));
+    assert!(!fallback_policy(None, None));
+    for on in ["1", "on", "true", "yes"] {
+        assert!(fallback_policy(tier11, Some(on)));
+        assert!(fallback_policy(None, Some(on)));
+    }
+    for off in ["0", "off", "false", "no"] {
+        assert!(!fallback_policy(tier10, Some(off)));
+    }
+    assert!(fallback_policy(tier11, Some(" On ")));
+    assert!(!fallback_policy(tier10, Some(" FALSE ")));
+    assert!(fallback_policy(tier10, Some("unknown")));
+    assert!(!fallback_policy(tier11, Some("unknown")));
 }
 
 fn raytracing_support(query: windows::core::Result<D3D12_RAYTRACING_TIER>) -> windows::core::Result<bool> {
